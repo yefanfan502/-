@@ -1,1 +1,120 @@
+name: Build VCam
 
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+jobs:
+  build:
+    runs-on: macos-14
+    timeout-minutes: 40
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Extract source
+        run: |
+          set -e
+          echo "=== 当前文件 ==="
+          ls -la
+          echo ""
+          echo "=== 解压 src.zip ==="
+          mkdir -p src
+          unzip -q src.zip -d src
+          ls -la src/ | head -20
+          echo ""
+          echo "=== 解压 sodium.zip ==="
+          mkdir -p sodium
+          unzip -q sodium.zip -d sodium
+          ls -la sodium/
+          ls -la sodium/lib/
+
+      - name: Install Theos
+        run: |
+          set -e
+          export THEOS="$HOME/theos"
+          echo "THEOS=$THEOS" >> $GITHUB_ENV
+
+          brew install ldid xz || true
+
+          git clone --recursive --depth 1 https://github.com/theos/theos.git "$THEOS"
+
+          mkdir -p "$THEOS/sdks"
+          cd /tmp
+          curl -sL -o sdks.zip https://github.com/theos/sdks/archive/refs/heads/master.zip
+          unzip -q sdks.zip
+          cp -R sdks-master/*.sdk "$THEOS/sdks/" || true
+
+          echo "=== SDK 列表 ==="
+          ls "$THEOS/sdks/" || true
+          echo "=== ldid ==="
+          ls -la "$THEOS/bin/ldid" || true
+
+      - name: Prepare sodium
+        run: |
+          set -e
+          cd src
+          mkdir -p release-auth/vendor/libsodium/lib
+          lipo -create ../sodium/lib/libsodium-arm64.a ../sodium/lib/libsodium-arm64e.a \
+               -output release-auth/vendor/libsodium/lib/libsodium.a
+          echo "架构: $(lipo -archs release-auth/vendor/libsodium/lib/libsodium.a)"
+          cp -R ../sodium/include release-auth/vendor/libsodium/
+          ls release-auth/vendor/libsodium/include/sodium.h
+
+      - name: Fix Makefile SDK
+        run: |
+          set -e
+          cd src
+          SDK_VER=$(ls "$THEOS/sdks/" | grep -oE '[0-9]+\.[0-9]+' | sort -V | tail -1)
+          echo "使用 SDK: $SDK_VER"
+          sed -i '' "s|iphone:clang:latest:14.0|iphone:clang:${SDK_VER}:14.0|" Makefile
+          head -3 Makefile
+
+      - name: Build
+        run: |
+          set -e
+          cd src
+          export THEOS="$HOME/theos"
+          export ARCHS="arm64 arm64e"
+          export VCL_SPIKE_BUILD_ID="unlocked-$(date +%Y%m%d)"
+          export PATH="$THEOS/bin:$PATH"
+
+          make clean || true
+          make 2>&1 | tee build.log
+
+          echo ""
+          echo "=== 产物 ==="
+          find .theos -name "*.dylib" 2>/dev/null | head -10
+
+      - name: Collect
+        if: success()
+        run: |
+          set -e
+          cd src
+          DYLIB=$(find .theos -name "libVCamLocalSpike.dylib" 2>/dev/null | head -1)
+          if [ -z "$DYLIB" ]; then
+            DYLIB=$(find .theos -name "*.dylib" 2>/dev/null | head -1)
+          fi
+          echo "找到: $DYLIB"
+          mkdir -p ../out
+          cp "$DYLIB" ../out/vcl_unlocked.dylib
+          ls -la ../out/
+          lipo -archs ../out/vcl_unlocked.dylib || true
+
+      - name: Upload dylib
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vcl_unlocked
+          path: out/vcl_unlocked.dylib
+          if-no-files-found: error
+
+      - name: Upload build log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: src/build.log
+          if-no-files-found: ignore
